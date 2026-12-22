@@ -5,7 +5,7 @@
 <title>Face ID test</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="strict-origin">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Face ID test">
 <!-- No network at all: nothing this page sees can leave the phone. -->
@@ -48,8 +48,8 @@
 <video id="v" playsinline muted hidden></video></section>
 
 <section><h2>5. Read a file from Google Drive</h2>
-<p>Paste the test line once, then tap. It reads one test file. No sign-in.</p>
-<input id="src" aria-label="Test line" placeholder="Test line" autocomplete="off" autocapitalize="off" spellcheck="false">
+<p>Paste your Google key once, then tap. It reads one test file. No sign-in.</p>
+<input id="src" aria-label="Google key" placeholder="Google key" autocomplete="off" autocapitalize="off" spellcheck="false">
 <button id="b5">Read the file</button><output id="o5"></output></section>
 
 <section><h2>Result to send back</h2>
@@ -63,6 +63,7 @@ const b64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 const SALT = enc.encode("face-id-test/v1"); // fixed: the same passkey must always give the same key
+const FILE = "1IcCIeJTazINxPuCh0mk0C_x_T8JCuvO0"; // shared by link, holds only test text
 const SECRET = "synthetic test text";
 const KEYS = ["cred", "iv", "box", "code", "run", "log"];
 const run = b64(random(6)); // a new value each time the page is opened
@@ -203,15 +204,14 @@ step(4, async () => {
 step(5, async () => {
   const typed = $("src").value.trim();
   const line = typed || localStorage.getItem("src") || "";
-  const m = /^([\w-]{20,60}) ([\w-]{20,60})$/.exec(line); // "<API key> <file id>"
-  if (!m) return say(5, "info", "Paste the whole test line first.");
+  if (!/^[\w.-]{20,100}$/.test(line)) return say(5, "info", "Paste the whole Google key first.");
   localStorage.setItem("src", line);
   const started = performance.now();
-  const r = await fetch(`https://www.googleapis.com/drive/v3/files/${m[2]}?alt=media`,
-    { headers: { "X-Goog-Api-Key": m[1] }, cache: "no-store", credentials: "omit" });
+  const r = await fetch(`https://www.googleapis.com/drive/v3/files/${FILE}?alt=media`,
+    { headers: { "X-Goog-Api-Key": line }, cache: "no-store", credentials: "omit" });
   const body = await r.text(), ms = Math.round(performance.now() - started);
   if (!r.ok) {
-    let why = ""; try { why = JSON.parse(body).error.message.replaceAll(m[1], "(key)").replaceAll(m[2], "(file)"); } catch { /* no JSON */ }
+    let why = ""; try { why = JSON.parse(body).error.message.replaceAll(line, "(key)").replaceAll(FILE, "(file)"); } catch { /* no JSON */ }
     return say(5, "fail", `Google answered ${r.status}. ${why.slice(0, 160)}`);
   }
   if (!body.startsWith("face-id-test ")) return say(5, "fail", "A file came back, but not the test file.");
