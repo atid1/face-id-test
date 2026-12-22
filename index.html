@@ -9,13 +9,14 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Face ID test">
 <!-- No network at all: nothing this page sees can leave the phone. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob: mediastream:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob: mediastream:; connect-src https://www.googleapis.com; base-uri 'none'; form-action 'none'">
 <style>
   :root { color-scheme: light dark; font: 17px/1.45 -apple-system, system-ui, sans-serif; }
   body { margin: 0 auto; max-width: 34rem; padding: max(1rem, env(safe-area-inset-top)) 1rem 3rem; }
   h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin: 0 0 .25rem; }
   section { border-top: 1px solid #8886; padding: 1rem 0; }
   p { margin: .25rem 0 .75rem; }
+  input { font: inherit; box-sizing: border-box; width: 100%; min-height: 48px; padding: 0 12px; margin-bottom: 8px; border: 1px solid #888; border-radius: 12px; }
   button { font: inherit; font-weight: 600; width: 100%; min-height: 48px; border: 0; border-radius: 12px; background: #0a5fd6; color: #fff; }
   button:disabled { opacity: .5; }
   output { display: block; margin-top: .75rem; font-weight: 600; overflow-wrap: anywhere; }
@@ -26,7 +27,7 @@
 </head>
 <body>
 <h1>Face ID test</h1>
-<p>A throwaway test page. It holds no figures and sends nothing anywhere.</p>
+<p>A throwaway test page. It holds no figures. Only step 5 uses the network: it reads one test file from Google Drive.</p>
 <output id="where"></output>
 
 <section><h2>1. Make a key</h2>
@@ -46,13 +47,10 @@
 <button id="b4">Open the camera</button><output id="o4"></output>
 <video id="v" playsinline muted hidden></video></section>
 
-<section><h2>5. Save a number in the passkey</h2>
-<p>Needs a passkey made today with step 1. Asks Face ID and stores a test number inside it.</p>
-<button id="b5">Save a number</button><output id="o5"></output></section>
-
-<section><h2>6. Read the number back</h2>
-<p>Erases everything this page saved, then asks Face ID for the key and the number.</p>
-<button id="b6">Erase and read</button><output id="o6"></output></section>
+<section><h2>5. Read a file from Google Drive</h2>
+<p>Paste the test line once, then tap. It reads one test file. No sign-in.</p>
+<input id="src" aria-label="Test line" placeholder="Test line" autocomplete="off" autocapitalize="off" spellcheck="false">
+<button id="b5">Read the file</button><output id="o5"></output></section>
 
 <section><h2>Result to send back</h2>
 <button id="copy">Copy the result</button><output id="oc"></output><pre id="report"></pre></section>
@@ -66,7 +64,7 @@ const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 const SALT = enc.encode("face-id-test/v1"); // fixed: the same passkey must always give the same key
 const SECRET = "synthetic test text";
-const KEYS = ["cred", "iv", "box", "code", "run", "number", "log"];
+const KEYS = ["cred", "iv", "box", "code", "run", "log"];
 const run = b64(random(6)); // a new value each time the page is opened
 const standalone = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
 const place = standalone ? "Home Screen app" : "browser tab";
@@ -111,7 +109,15 @@ async function unlock(ids) {
     extensions: { prf: { eval: { first: SALT } } },
   } });
   const prf = got.getClientExtensionResults().prf?.results?.first;
-  return { id: got.rawId, prf };
+  return { id: got.rawId, prf, handle: got.response.userHandle };
+}
+// 58 bytes: 32 random and a check of them, so a returned id proves itself with nothing saved
+async function idCheck(b) { return new Uint8Array(await crypto.subtle.digest("SHA-256", b.slice(0, 32))).slice(0, 26); }
+async function newId() { const r = random(32); return Uint8Array.from([...r, ...await idCheck(r)]); }
+async function idText(handle) {
+  const b = new Uint8Array(handle || 0);
+  if (b.length !== 58) return ` Passkey id: ${b.length} bytes, made by an older version of this page. Do step 1 again.`;
+  return b64(await idCheck(b)) === b64(b.slice(32)) ? " Passkey id: all 58 bytes came back." : " Passkey id: came back changed.";
 }
 function step(n, work) {
   $("b" + n).addEventListener("click", async () => {
@@ -124,20 +130,19 @@ function step(n, work) {
 step(1, async () => {
   const made = await navigator.credentials.create({ publicKey: {
     challenge: random(32), rp: { id: location.hostname, name: "Face ID test" },
-    user: { id: random(16), name: "face-id-test", displayName: "Face ID test" },
+    user: { id: await newId(), name: "face-id-test", displayName: "Face ID test" },
     pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
     authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "required", userVerification: "required" },
-    extensions: { prf: { eval: { first: SALT } }, largeBlob: { support: "preferred" } },
+    extensions: { prf: { eval: { first: SALT } } },
   } });
   for (const k of KEYS) if (k !== "log") localStorage.removeItem(k);
   localStorage.setItem("cred", b64(made.rawId));
   const ext = made.getClientExtensionResults(), prf = ext.prf;
-  const room = ext.largeBlob?.supported ? " It can hold a number." : " It says it cannot hold a number.";
   if (prf?.results?.first) {
     const k = await keyFrom(prf.results.first);
     await seal(k);
-    say(1, "pass", `Key made, code ${k.code}. Now step 2.${room}`);
-  } else if (prf?.enabled) say(1, "info", "Passkey made, the key comes only at unlock. Now step 2." + room);
+    say(1, "pass", `Key made, code ${k.code}. Now step 2.`);
+  } else if (prf?.enabled) say(1, "info", "Passkey made, the key comes only at unlock. Now step 2.");
   else say(1, "info", "Passkey made, but iOS did not say it can give a key. Try step 2 anyway.");
 });
 
@@ -160,14 +165,15 @@ step(2, async () => {
 step(3, async () => {
   const before = localStorage.getItem("code");
   for (const k of KEYS) if (k !== "log") localStorage.removeItem(k);
-  const { id, prf } = await unlock([]);
+  const { id, prf, handle } = await unlock([]);
   if (!prf) return say(3, "fail", "Face ID found the passkey, but iOS gave no key.");
   const k = await keyFrom(prf);
   localStorage.setItem("cred", b64(id));
   await seal(k);
   if (!before) return say(3, "info", `Recovered a key, code ${k.code}. Compare it with the code you had before.`);
   if (before !== k.code) return say(3, "fail", `Recovered a different key: code ${k.code}, before it was ${before}.`);
-  say(3, "pass", `Recovered the same key, code ${k.code}, with nothing saved.`);
+  const note = await idText(handle);
+  say(3, note.includes("came back changed") ? "fail" : "pass", `Recovered the same key, code ${k.code}, with nothing saved.${note}`);
 });
 
 step(4, async () => {
@@ -195,36 +201,21 @@ step(4, async () => {
 });
 
 step(5, async () => {
-  const cred = localStorage.getItem("cred");
-  if (!cred) return say(5, "info", "No key saved here. Do step 1 first.");
-  const n = String(1000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 9000));
-  const got = await navigator.credentials.get({ publicKey: {
-    challenge: random(32), rpId: location.hostname, userVerification: "required",
-    allowCredentials: [{ type: "public-key", id: unb64(cred) }], // a write needs exactly one named passkey
-    extensions: { largeBlob: { write: enc.encode(n) } },
-  } });
-  if (got.getClientExtensionResults().largeBlob?.written !== true) return say(5, "fail", "Face ID worked, but the number was not saved.");
-  localStorage.setItem("number", n);
-  say(5, "pass", `Number ${n} saved in the passkey. Now step 6.`);
-});
-
-step(6, async () => {
-  const before = localStorage.getItem("number");
-  for (const k of KEYS) if (k !== "log") localStorage.removeItem(k);
-  const got = await navigator.credentials.get({ publicKey: {
-    challenge: random(32), rpId: location.hostname, userVerification: "required", allowCredentials: [],
-    extensions: { prf: { eval: { first: SALT } }, largeBlob: { read: true } },
-  } });
-  const ext = got.getClientExtensionResults(), prf = ext.prf?.results?.first;
-  localStorage.setItem("cred", b64(got.rawId));
-  let code = "no key";
-  if (prf) { const k = await keyFrom(prf); await seal(k); code = `key code ${k.code}`; }
-  if (!ext.largeBlob?.blob) return say(6, "fail", `No number came back (${code}).`);
-  const n = dec.decode(ext.largeBlob.blob);
-  if (!prf) return say(6, "fail", `Number ${n} came back, but no key in the same prompt.`);
-  if (!before) return say(6, "info", `Number ${n} and ${code} came back. Compare with the number you saved.`);
-  if (n !== before) return say(6, "fail", `Number ${n} came back, but ${before} was saved.`);
-  say(6, "pass", `Number ${n} and ${code} came back in one prompt, with nothing saved.`);
+  const typed = $("src").value.trim();
+  const line = typed || localStorage.getItem("src") || "";
+  const m = /^([\w-]{20,60}) ([\w-]{20,60})$/.exec(line); // "<API key> <file id>"
+  if (!m) return say(5, "info", "Paste the whole test line first.");
+  localStorage.setItem("src", line);
+  const started = performance.now();
+  const r = await fetch(`https://www.googleapis.com/drive/v3/files/${m[2]}?alt=media`,
+    { headers: { "X-Goog-Api-Key": m[1] }, cache: "no-store", credentials: "omit" });
+  const body = await r.text(), ms = Math.round(performance.now() - started);
+  if (!r.ok) {
+    let why = ""; try { why = JSON.parse(body).error.message.replaceAll(m[1], "(key)").replaceAll(m[2], "(file)"); } catch { /* no JSON */ }
+    return say(5, "fail", `Google answered ${r.status}. ${why.slice(0, 160)}`);
+  }
+  if (!body.startsWith("face-id-test ")) return say(5, "fail", "A file came back, but not the test file.");
+  say(5, "pass", `Read "${body.slice(0, 60).trim()}" in ${ms} ms, without signing in.`);
 });
 
 $("copy").addEventListener("click", async () => {
