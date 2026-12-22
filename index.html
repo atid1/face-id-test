@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Face ID test</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Face ID test">
+<!-- No network at all: nothing this page sees can leave the phone. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob: mediastream:; base-uri 'none'; form-action 'none'">
+<style>
+  :root { color-scheme: light dark; font: 17px/1.45 -apple-system, system-ui, sans-serif; }
+  body { margin: 0 auto; max-width: 34rem; padding: max(1rem, env(safe-area-inset-top)) 1rem 3rem; }
+  h1 { font-size: 1.5rem; } h2 { font-size: 1.1rem; margin: 0 0 .25rem; }
+  section { border-top: 1px solid #8886; padding: 1rem 0; }
+  p { margin: .25rem 0 .75rem; }
+  button { font: inherit; font-weight: 600; width: 100%; min-height: 48px; border: 0; border-radius: 12px; background: #0a5fd6; color: #fff; }
+  button:disabled { opacity: .5; }
+  output { display: block; margin-top: .75rem; font-weight: 600; overflow-wrap: anywhere; }
+  .pass::before { content: "PASS  "; } .fail::before { content: "FAIL  "; } .info::before { content: "NOTE  "; }
+  video { width: 100%; border-radius: 12px; margin-top: .75rem; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; user-select: all; -webkit-user-select: all; }
+</style>
+</head>
+<body>
+<h1>Face ID test</h1>
+<p>A throwaway test page. It holds no figures and sends nothing anywhere.</p>
+<output id="where"></output>
+
+<section><h2>1. Make a key</h2>
+<p>Tap once. iOS asks to save a passkey with Face ID.</p>
+<button id="b1">Make a key</button><output id="o1"></output></section>
+
+<section><h2>2. Unlock</h2>
+<p>Tap once now. Then close the app fully (swipe it away), open it from the Home Screen and tap again.</p>
+<button id="b2">Unlock with Face ID</button><output id="o2"></output></section>
+
+<section><h2>3. Lose the storage, get back in</h2>
+<p>Erases everything this page saved, then asks Face ID for the same key.</p>
+<button id="b3">Erase and recover</button><output id="o3"></output></section>
+
+<section><h2>4. Camera</h2>
+<p>Allow the camera and point it at anything. It turns off by itself.</p>
+<button id="b4">Open the camera</button><output id="o4"></output>
+<video id="v" playsinline muted hidden></video></section>
+
+<section><h2>Result to send back</h2>
+<button id="copy">Copy the result</button><output id="oc"></output><pre id="report"></pre></section>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const random = (n) => crypto.getRandomValues(new Uint8Array(n));
+const SALT = enc.encode("face-id-test/v1"); // fixed: the same passkey must always give the same key
+const SECRET = "synthetic test text";
+const KEYS = ["cred", "iv", "box", "code", "run", "log"];
+const run = b64(random(6)); // a new value each time the page is opened
+const standalone = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+const place = standalone ? "Home Screen app" : "browser tab";
+let log = JSON.parse(localStorage.getItem("log") || "[]");
+
+function show() {
+  $("report").textContent = [`Opened as: ${place}`, `Browser: ${navigator.userAgent}`, ...log].join("\n");
+}
+function say(step, kind, text) {
+  const el = $("o" + step);
+  el.className = kind; el.textContent = text;
+  log.push(`[${standalone ? "app" : "tab"}] step ${step} ${kind.toUpperCase()}: ${text}`);
+  localStorage.setItem("log", JSON.stringify(log));
+  show();
+}
+async function keyFrom(prf) {
+  const hash = await crypto.subtle.digest("SHA-256", prf);
+  const code = [...new Uint8Array(hash)].slice(0, 3).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const base = await crypto.subtle.importKey("raw", prf, "HKDF", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(), info: enc.encode("face-id-test") },
+    base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  return { key, code };
+}
+async function seal({ key, code }) {
+  const iv = random(12);
+  const box = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(SECRET));
+  for (const [k, v] of Object.entries({ iv: b64(iv), box: b64(box), code, run })) localStorage.setItem(k, v);
+}
+async function opens({ key }) {
+  try {
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: unb64(localStorage.getItem("iv")) }, key, unb64(localStorage.getItem("box")));
+    return dec.decode(plain) === SECRET;
+  } catch { return false; }
+}
+// ids empty: iOS must find the passkey by itself, as after a storage clear
+async function unlock(ids) {
+  const got = await navigator.credentials.get({ publicKey: {
+    challenge: random(32), rpId: location.hostname, userVerification: "required",
+    allowCredentials: ids.map((id) => ({ type: "public-key", id })),
+    extensions: { prf: { eval: { first: SALT } } },
+  } });
+  const prf = got.getClientExtensionResults().prf?.results?.first;
+  return { id: got.rawId, prf };
+}
+function step(n, work) {
+  $("b" + n).addEventListener("click", async () => {
+    $("b" + n).disabled = true;
+    try { await work(); } catch (e) { say(n, "fail", `${e.name}: ${e.message}`); }
+    $("b" + n).disabled = false;
+  });
+}
+
+step(1, async () => {
+  const made = await navigator.credentials.create({ publicKey: {
+    challenge: random(32), rp: { id: location.hostname, name: "Face ID test" },
+    user: { id: random(16), name: "face-id-test", displayName: "Face ID test" },
+    pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+    authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "required", userVerification: "required" },
+    extensions: { prf: { eval: { first: SALT } } },
+  } });
+  for (const k of KEYS) if (k !== "log") localStorage.removeItem(k);
+  localStorage.setItem("cred", b64(made.rawId));
+  const prf = made.getClientExtensionResults().prf;
+  if (prf?.results?.first) {
+    const k = await keyFrom(prf.results.first);
+    await seal(k);
+    say(1, "pass", `Key made, code ${k.code}. Now step 2.`);
+  } else if (prf?.enabled) say(1, "info", "Passkey made, the key comes only at unlock. Now step 2.");
+  else say(1, "info", "Passkey made, but iOS did not say it can give a key. Try step 2 anyway.");
+});
+
+step(2, async () => {
+  const cred = localStorage.getItem("cred");
+  if (!cred) return say(2, "info", "No key saved here. Do step 1 first, or step 3 if you made one before.");
+  const { prf } = await unlock([unb64(cred)]);
+  if (!prf) return say(2, "fail", "Face ID worked, but iOS gave no key.");
+  const k = await keyFrom(prf);
+  if (!localStorage.getItem("box")) {
+    await seal(k);
+    return say(2, "info", `Got a key, code ${k.code}. Tap Unlock once more to check it stays the same.`);
+  }
+  const reopened = localStorage.getItem("run") !== run;
+  if (!(await opens(k))) return say(2, "fail", `Got a different key (code ${k.code}), the saved text does not open.`);
+  say(2, "pass", `Same key${reopened ? " after the app was closed and opened" : ""}, code ${k.code}.`
+    + (reopened ? "" : " Now close the app fully and unlock again."));
+});
+
+step(3, async () => {
+  const before = localStorage.getItem("code");
+  for (const k of KEYS) if (k !== "log") localStorage.removeItem(k);
+  const { id, prf } = await unlock([]);
+  if (!prf) return say(3, "fail", "Face ID found the passkey, but iOS gave no key.");
+  const k = await keyFrom(prf);
+  localStorage.setItem("cred", b64(id));
+  await seal(k);
+  if (!before) return say(3, "info", `Recovered a key, code ${k.code}. Compare it with the code you had before.`);
+  if (before !== k.code) return say(3, "fail", `Recovered a different key: code ${k.code}, before it was ${before}.`);
+  say(3, "pass", `Recovered the same key, code ${k.code}, with nothing saved.`);
+});
+
+step(4, async () => {
+  const v = $("v");
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+  try {
+    v.srcObject = stream; v.hidden = false;
+    await v.play();
+    await new Promise((r) => setTimeout(r, 3000));
+    const c = document.createElement("canvas");
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    const g = c.getContext("2d");
+    g.drawImage(v, 0, 0);
+    const px = g.getImageData(0, 0, c.width, c.height).data;
+    let low = 255, high = 0;
+    for (let i = 0; i < px.length; i += 4) { low = Math.min(low, px[i]); high = Math.max(high, px[i]); }
+    const size = `${c.width}x${c.height}`;
+    const reader = "BarcodeDetector" in window ? "built in" : "not built in, the app must bring its own";
+    if (high - low < 10) say(4, "fail", `The camera opened (${size}) but the picture is blank.`);
+    else say(4, "pass", `The page can read the camera picture (${size}). QR reader: ${reader}.`);
+  } finally {
+    stream.getTracks().forEach((t) => t.stop());
+    v.srcObject = null; v.hidden = true;
+  }
+});
+
+$("copy").addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText($("report").textContent); $("oc").textContent = "Copied."; }
+  catch { $("oc").textContent = "Could not copy. Select the text below, or take a screenshot."; }
+});
+
+$("where").className = standalone ? "pass" : "info";
+$("where").textContent = standalone ? "Opened from the Home Screen."
+  : "Opened in a browser tab. Tap Share, then Add to Home Screen, and open it from there before testing.";
+show();
+</script>
+</body>
+</html>
