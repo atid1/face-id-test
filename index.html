@@ -46,6 +46,14 @@
 <button id="b4">Open the camera</button><output id="o4"></output>
 <video id="v" playsinline muted hidden></video></section>
 
+<section><h2>5. Save a number in the passkey</h2>
+<p>Needs a passkey made today with step 1. Asks Face ID and stores a test number inside it.</p>
+<button id="b5">Save a number</button><output id="o5"></output></section>
+
+<section><h2>6. Read the number back</h2>
+<p>Erases everything this page saved, then asks Face ID for the key and the number.</p>
+<button id="b6">Erase and read</button><output id="o6"></output></section>
+
 <section><h2>Result to send back</h2>
 <button id="copy">Copy the result</button><output id="oc"></output><pre id="report"></pre></section>
 
@@ -58,7 +66,7 @@ const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
 const SALT = enc.encode("face-id-test/v1"); // fixed: the same passkey must always give the same key
 const SECRET = "synthetic test text";
-const KEYS = ["cred", "iv", "box", "code", "run", "log"];
+const KEYS = ["cred", "iv", "box", "code", "run", "number", "log"];
 const run = b64(random(6)); // a new value each time the page is opened
 const standalone = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
 const place = standalone ? "Home Screen app" : "browser tab";
@@ -119,16 +127,17 @@ step(1, async () => {
     user: { id: random(16), name: "face-id-test", displayName: "Face ID test" },
     pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
     authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "required", userVerification: "required" },
-    extensions: { prf: { eval: { first: SALT } } },
+    extensions: { prf: { eval: { first: SALT } }, largeBlob: { support: "preferred" } },
   } });
   for (const k of KEYS) if (k !== "log") localStorage.removeItem(k);
   localStorage.setItem("cred", b64(made.rawId));
-  const prf = made.getClientExtensionResults().prf;
+  const ext = made.getClientExtensionResults(), prf = ext.prf;
+  const room = ext.largeBlob?.supported ? " It can hold a number." : " It says it cannot hold a number.";
   if (prf?.results?.first) {
     const k = await keyFrom(prf.results.first);
     await seal(k);
-    say(1, "pass", `Key made, code ${k.code}. Now step 2.`);
-  } else if (prf?.enabled) say(1, "info", "Passkey made, the key comes only at unlock. Now step 2.");
+    say(1, "pass", `Key made, code ${k.code}. Now step 2.${room}`);
+  } else if (prf?.enabled) say(1, "info", "Passkey made, the key comes only at unlock. Now step 2." + room);
   else say(1, "info", "Passkey made, but iOS did not say it can give a key. Try step 2 anyway.");
 });
 
@@ -183,6 +192,39 @@ step(4, async () => {
     stream.getTracks().forEach((t) => t.stop());
     v.srcObject = null; v.hidden = true;
   }
+});
+
+step(5, async () => {
+  const cred = localStorage.getItem("cred");
+  if (!cred) return say(5, "info", "No key saved here. Do step 1 first.");
+  const n = String(1000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 9000));
+  const got = await navigator.credentials.get({ publicKey: {
+    challenge: random(32), rpId: location.hostname, userVerification: "required",
+    allowCredentials: [{ type: "public-key", id: unb64(cred) }], // a write needs exactly one named passkey
+    extensions: { largeBlob: { write: enc.encode(n) } },
+  } });
+  if (got.getClientExtensionResults().largeBlob?.written !== true) return say(5, "fail", "Face ID worked, but the number was not saved.");
+  localStorage.setItem("number", n);
+  say(5, "pass", `Number ${n} saved in the passkey. Now step 6.`);
+});
+
+step(6, async () => {
+  const before = localStorage.getItem("number");
+  for (const k of KEYS) if (k !== "log") localStorage.removeItem(k);
+  const got = await navigator.credentials.get({ publicKey: {
+    challenge: random(32), rpId: location.hostname, userVerification: "required", allowCredentials: [],
+    extensions: { prf: { eval: { first: SALT } }, largeBlob: { read: true } },
+  } });
+  const ext = got.getClientExtensionResults(), prf = ext.prf?.results?.first;
+  localStorage.setItem("cred", b64(got.rawId));
+  let code = "no key";
+  if (prf) { const k = await keyFrom(prf); await seal(k); code = `key code ${k.code}`; }
+  if (!ext.largeBlob?.blob) return say(6, "fail", `No number came back (${code}).`);
+  const n = dec.decode(ext.largeBlob.blob);
+  if (!prf) return say(6, "fail", `Number ${n} came back, but no key in the same prompt.`);
+  if (!before) return say(6, "info", `Number ${n} and ${code} came back. Compare with the number you saved.`);
+  if (n !== before) return say(6, "fail", `Number ${n} came back, but ${before} was saved.`);
+  say(6, "pass", `Number ${n} and ${code} came back in one prompt, with nothing saved.`);
 });
 
 $("copy").addEventListener("click", async () => {
